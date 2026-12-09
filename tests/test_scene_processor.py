@@ -337,5 +337,63 @@ class VideoStreamReleaseTests(unittest.TestCase):
         self.assertTrue(video.closed)
 
 
+class SettledEndFrameTests(unittest.TestCase):
+    """The slide image must come from the steady end of the slide, so merged builds are visible."""
+
+    BULLETS = ["alpha beta gamma delta", "epsilon zeta eta theta", "iota kappa lambda mu", "nu xi omicron pi"]
+
+    def make_video(self, webcam=False):
+        plan = [
+            (0, dict(title="Build", bullets=self.BULLETS, shown=2)),
+            (13, dict(title="Build", bullets=self.BULLETS, shown=3)),
+            (26, dict(title="Build", bullets=self.BULLETS, shown=4)),
+            (40, dict(title="Next slide", bullets=self.BULLETS[::-1], shown=4)),
+        ]
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "builds.avi")
+        write_video(path, plan, 60, webcam=webcam)
+        return path
+
+    def test_image_time_is_after_the_last_build(self):
+        path = self.make_video()
+        cap = cv2.VideoCapture(path)
+        try:
+            seconds = SceneProcessor()._settled_end_time(cap, FRAME_RATE, 0.0, 40.0)
+        finally:
+            cap.release()
+        self.assertGreaterEqual(seconds, 26)
+        self.assertLess(seconds, 40)
+
+    def test_webcam_does_not_stop_the_frame_from_settling(self):
+        path = self.make_video(webcam=True)
+        processor = SceneProcessor()
+        _timestamps, _diagnostics, mask = processor._detect_adaptive(
+            path, {**detection_options("fewer", 10, 60), "preserve_slide_replacements": True}, []
+        )
+        self.assertIsNotNone(mask)
+        cap = cv2.VideoCapture(path)
+        try:
+            seconds = processor._settled_end_time(cap, FRAME_RATE, 0.0, 40.0, mask)
+        finally:
+            cap.release()
+        self.assertGreaterEqual(seconds, 26)
+
+    def test_interval_too_short_to_judge_falls_back_to_start(self):
+        path = self.make_video()
+        cap = cv2.VideoCapture(path)
+        try:
+            self.assertEqual(SceneProcessor()._settled_end_time(cap, FRAME_RATE, 12.0, 13.5), 12.0)
+        finally:
+            cap.release()
+
+    def test_adaptive_detection_still_returns_two_values(self):
+        path = self.make_video()
+        result = SceneProcessor().detect_adaptive_scenes(
+            path, {**detection_options("fewer", 10, 60), "preserve_slide_replacements": True}, []
+        )
+        self.assertEqual(len(result), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

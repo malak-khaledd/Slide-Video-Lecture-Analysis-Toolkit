@@ -27,6 +27,12 @@ ADAPTIVE_PRESETS = {
     "fewer": {"change_threshold": 0.015, "keep_builds": "none", "large_build": 1.0},
 }
 MINIMUM_SLIDE_DURATION_FLOOR = 2.0
+# The slide image is taken near the END of each slide's interval, once step-by-step
+# builds are on screen and before the next transition starts. Taking it at the start
+# meant merged builds were missing from the image that OCR reads.
+SETTLED_END_MARGIN_SECONDS = 1.0
+SETTLED_FRAME_STEP_SECONDS = 1.0
+SETTLED_MAX_CANDIDATES = 6
 
 
 def resolve_minimum_slide_duration(options: dict, duration_seconds: float) -> dict:
@@ -184,6 +190,7 @@ class SceneProcessor:
             timestamp for timestamp in chapter_timestamps
             if timestamp <= duration_seconds
         ]
+        static_mask = None
         if mode == "chapters":
             if not chapter_timestamps:
                 raise ValueError(
@@ -202,14 +209,21 @@ class SceneProcessor:
                 video_path, options, chapter_timestamps
             )
         else:
-            timestamps, diagnostics = self.detect_adaptive_scenes(
+            timestamps, diagnostics, static_mask = self._detect_adaptive(
                 video_path, options, chapter_timestamps
             )
 
         diagnostics_path = SCENES_DIR / f"{video_id}_diagnostics.json"
         diagnostics_path.write_text(json.dumps(diagnostics), encoding="utf-8")
+        frame_policy = (
+            "settled_end"
+            if mode not in ("content", "chapters")
+            and options.get("representative_frame", "end") != "start"
+            else "start"
+        )
         return self.build_scene_changes(
-            video_path, timestamps, options["screenshot_height"]
+            video_path, timestamps, options["screenshot_height"],
+            frame_policy=frame_policy, static_mask=static_mask,
         )
 
     @staticmethod
@@ -284,6 +298,13 @@ class SceneProcessor:
 
     def detect_adaptive_scenes(self, video_path: str, options: dict, chapter_timestamps: list) -> tuple:
         """Detect settled slide states in one low-resolution pass."""
+        timestamps, diagnostics, _static_mask = self._detect_adaptive(
+            video_path, options, chapter_timestamps
+        )
+        return timestamps, diagnostics
+
+    def _detect_adaptive(self, video_path: str, options: dict, chapter_timestamps: list) -> tuple:
+        """Adaptive detection; also returns the static-area mask used for comparisons."""
         fps, frame_count, duration_seconds, sample_interval, samples = (
             self._sample_video_signatures(video_path)
         )
@@ -293,7 +314,7 @@ class SceneProcessor:
                 "duration_seconds": duration_seconds,
                 "sampled_frames": len(samples),
                 "detected_changes": 1,
-            }
+            }, None
         mask = self._static_area_mask([signature for _, signature in samples])
         timestamps, diagnostics = self._select_adaptive_timestamps(
             samples, duration_seconds, options, chapter_timestamps, mask
@@ -314,7 +335,7 @@ class SceneProcessor:
                 100.0 if mask is None else float(mask.mean() * 100)
             ),
         })
-        return timestamps, diagnostics
+        return timestamps, diagnostics, mask
 
     @staticmethod
     def _signature(frame):
@@ -506,6 +527,32 @@ class SceneProcessor:
             "detected_changes": len(timestamps),
         }
 
+    def _signature_at(self, cap, fps, seconds):
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(seconds * fps)))
+        success, frame = cap.read()
+        return self._signature(frame) if success else None
+
+    def _settled_end_time(self, cap, fps, start, end, mask=None):
+        """Latest time in [start, end) that is steady: after builds, before the next transition.
+
+        A time counts as steady when the frame one step earlier looks the same
+        (outside live regions such as a webcam). Falls back to ``start``.
+        """
+        step = SETTLED_FRAME_STEP_SECONDS
+        seconds = end - SETTLED_END_MARGIN_SECONDS
+        for _ in range(SETTLED_MAX_CANDIDATES):
+            if seconds - step < start:
+                break
+            later = self._signature_at(cap, fps, seconds)
+            earlier = self._signature_at(cap, fps, seconds - step)
+            if (
+                later is not None and earlier is not None
+                and self._change_fraction(earlier, later, mask) < NOISE_CHANGE_FRACTION
+            ):
+                return seconds
+            seconds -= step
+        return start
+
     @staticmethod
     def _video_duration(video_path):
         capture = cv2.VideoCapture(video_path)
@@ -622,8 +669,16 @@ class SceneProcessor:
                 )
         return sorted(set(timestamps))
 
-    def build_scene_changes(self, video_path: str, timestamps: list, screenshot_height: int = 720) -> list:
-        """Create scene records and preview images for detected timestamps."""
+    def build_scene_changes(
+        self, video_path: str, timestamps: list, screenshot_height: int = 720,
+        frame_policy: str = "start", static_mask=None,
+    ) -> list:
+        """Create scene records and preview images for detected timestamps.
+
+        ``time_seconds`` is always when the slide starts. With
+        ``frame_policy="settled_end"`` the image comes from the steady end of the
+        slide's interval (see ``image_time_seconds``) so that builds are visible.
+        """
         cap = cv2.VideoCapture(video_path)
         fps = cap.get(cv2.CAP_PROP_FPS)
         frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
@@ -641,7 +696,12 @@ class SceneProcessor:
                 seconds = int(timestamp % 60)
                 
                 # Generate thumbnail and full-size image
-                frame_number = int(timestamp * fps)
+                interval_end = timestamps[i + 1] if i + 1 < len(timestamps) else duration_seconds
+                image_time = (
+                    self._settled_end_time(cap, fps, timestamp, interval_end, static_mask)
+                    if frame_policy == "settled_end" else timestamp
+                )
+                frame_number = int(image_time * fps)
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_number)
                 ret, frame = cap.read()
                 
@@ -677,6 +737,7 @@ class SceneProcessor:
                 scene_changes.append({
                     "timestamp": f"{minutes:02d}:{seconds:02d}",
                     "time_seconds": timestamp,
+                    "image_time_seconds": round(image_time, 3),
                     "duration": (
                         timestamps[i + 1] - timestamp
                         if i + 1 < len(timestamps)
