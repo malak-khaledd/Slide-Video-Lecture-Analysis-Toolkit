@@ -38,6 +38,8 @@ ADAPTIVE_PRESETS = {
 }
 MINIMUM_SLIDE_DURATION_FLOOR = 2.0
 FLOOR_ROUNDING_TOLERANCE = 0.05
+SIDE_STRIP_MAX_WIDTH = 0.25
+LIVE_REGION_MIN_AREA = 0.004   # smaller live blobs (a cursor) are not worth masking
 # The slide image is taken near the END of each slide's interval, once step-by-step
 # builds are on screen and before the next transition starts. Taking it at the start
 # meant merged builds were missing from the image that OCR reads.
@@ -604,6 +606,34 @@ class SceneProcessor:
             "detected_changes": len(timestamps),
         }
 
+    @staticmethod
+    def live_regions(static_mask):
+        """Boxes [x1, y1, x2, y2] as fractions of the frame for areas that keep moving.
+
+        These are webcam insets and participant lists. Text found inside them
+        (names, labels) is not slide content, so OCR skips it.
+        """
+        if static_mask is None:
+            return []
+        live = (~static_mask).astype(np.uint8)
+        height, width = live.shape
+        count, _labels, stats, _centroids = cv2.connectedComponentsWithStats(live, connectivity=8)
+        regions = []
+        for index in range(1, count):
+            x, y, w, h, area = stats[index]
+            if area < LIVE_REGION_MIN_AREA * width * height:
+                continue
+            left = max(0, x - 1) / width
+            right = min(width, x + w + 1) / width
+            top = max(0, y - 1) / height
+            bottom = min(height, y + h + 1) / height
+            # Meeting tools stack the speaker webcam above a static participant
+            # list in one side strip, so a live box on the edge covers the strip.
+            if (right >= 0.99 or left <= 0.01) and right - left <= SIDE_STRIP_MAX_WIDTH:
+                top, bottom = 0.0, 1.0
+            regions.append([round(float(v), 4) for v in (left, top, right, bottom)])
+        return regions
+
     def _signature_at(self, cap, fps, seconds):
         cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(seconds * fps)))
         success, frame = cap.read()
@@ -801,6 +831,7 @@ class SceneProcessor:
         frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
         duration_seconds = frame_count / fps if fps > 0 else 0
         video_id = os.path.splitext(os.path.basename(video_path))[0]
+        ignore_regions = self.live_regions(static_mask)
 
         video_thumbnails_dir = str(THUMBNAILS_DIR / video_id)
         video_fullsize_dir = str(FULLSIZE_IMAGES_DIR / video_id)
@@ -851,7 +882,7 @@ class SceneProcessor:
                     
                     print(f"Generated thumbnail and fullsize image for scene {i}")
                     
-                scene_changes.append({
+                scene_record = {
                     "timestamp": f"{minutes:02d}:{seconds:02d}",
                     "time_seconds": timestamp,
                     "image_time_seconds": round(image_time, 3),
@@ -862,7 +893,10 @@ class SceneProcessor:
                     ),
                     "thumbnail": f"/thumbnails/{video_id}/{i}.jpg",
                     "fullsize": f"/fullsize_images/{video_id}/{i}.jpg"
-                })
+                }
+                if ignore_regions:
+                    scene_record["ignore_regions"] = ignore_regions
+                scene_changes.append(scene_record)
             
         cap.release()
         return scene_changes

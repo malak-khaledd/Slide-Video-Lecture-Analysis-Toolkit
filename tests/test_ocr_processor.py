@@ -246,5 +246,30 @@ class TesseractPreparationTests(unittest.TestCase):
         self.assertEqual(read.call_args.kwargs["config"], "--psm 6")
 
 
+class IgnoredRegionTests(unittest.TestCase):
+    SIZE = [1000, 500]
+
+    def boxes(self, *bboxes):
+        return [{"class": "Other-text", "bbox": list(b)} for b in bboxes]
+
+    def test_boxes_inside_the_webcam_column_are_dropped(self):
+        detections = self.boxes((820, 20, 900, 40), (100, 100, 500, 200))
+        kept = OCRProcessor.drop_detections_in_regions(detections, [[0.8, 0.0, 1.0, 1.0]], self.SIZE)
+        self.assertEqual([d["bbox"] for d in kept], [[100, 100, 500, 200]])
+
+    def test_box_mostly_outside_the_region_is_kept(self):
+        detections = self.boxes((700, 100, 900, 150))   # only 100 of 200 px inside -> exactly half
+        kept = OCRProcessor.drop_detections_in_regions(detections, [[0.9, 0.0, 1.0, 1.0]], self.SIZE)
+        self.assertEqual(len(kept), 1)
+
+    def test_no_regions_changes_nothing(self):
+        detections = self.boxes((0, 0, 10, 10))
+        self.assertEqual(OCRProcessor.drop_detections_in_regions(detections, [], self.SIZE), detections)
+        self.assertEqual(OCRProcessor.drop_detections_in_regions(detections, None, self.SIZE), detections)
+
+    def test_missing_scene_file_gives_no_regions(self):
+        self.assertEqual(OCRProcessor.scene_ignore_regions("/nonexistent/scenes.json", 0), [])
+
+
 if __name__ == "__main__":
     unittest.main()

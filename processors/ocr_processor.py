@@ -17,6 +17,7 @@ from project_paths import resolve_model_path, FULLSIZE_IMAGES_DIR, SCENES_DIR
 TESSERACT_TIMEOUT_SECONDS = 30
 # YOLO classes whose boxes are read with OCR. "obj-text" is the text inside tables,
 # diagrams and charts; leaving it out meant that text was detected but never read.
+IGNORED_REGION_OVERLAP = 0.5
 OCR_TEXT_CLASSES = ("title", "page-text", "other-text", "caption", "obj-text")
 # Crops are enlarged before Tesseract: it reads small slide text much better at ~30 px glyph height.
 TESSERACT_UPSCALE = 3
@@ -217,7 +218,9 @@ class OCRProcessor:
                     break
                 
                 video_id, scene_index, image_path, scene_path = item
-                result = self.process_image_with_yolo(image_path)
+                result = self.process_image_with_yolo(
+                    image_path, self.scene_ignore_regions(scene_path, scene_index)
+                )
                 
                 if result["success"]:
                     self.update_scene_with_yolo_results(scene_path, scene_index, result)
@@ -229,8 +232,41 @@ class OCRProcessor:
                 with self.task_lock:
                     self.yolo_tasks_completed += 1
 
-    def process_image_with_yolo(self, image_path: str):
-        """Process an image with YOLOv8 and return the results."""
+    @staticmethod
+    def scene_ignore_regions(scene_path, scene_index):
+        try:
+            with open(scene_path, "r") as f:
+                return json.load(f)[scene_index].get("ignore_regions") or []
+        except (OSError, ValueError, IndexError, KeyError, TypeError):
+            return []
+
+    @staticmethod
+    def drop_detections_in_regions(detections, regions, image_size):
+        """Remove boxes that mostly lie inside ignored (webcam / participant list) areas."""
+        if not regions or not image_size:
+            return detections
+        width, height = image_size
+        kept = []
+        for detection in detections:
+            x1, y1, x2, y2 = detection["bbox"]
+            area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            inside = 0.0
+            for rx1, ry1, rx2, ry2 in regions:
+                overlap_w = min(x2, rx2 * width) - max(x1, rx1 * width)
+                overlap_h = min(y2, ry2 * height) - max(y1, ry1 * height)
+                if overlap_w > 0 and overlap_h > 0:
+                    inside += overlap_w * overlap_h
+            if area > 0 and inside / area >= IGNORED_REGION_OVERLAP:
+                continue
+            kept.append(detection)
+        return kept
+
+    def process_image_with_yolo(self, image_path: str, ignore_regions=None):
+        """Process an image with YOLOv8 and return the results.
+
+        ``ignore_regions`` are [x1, y1, x2, y2] fractions of the image (webcam,
+        participant list); boxes mostly inside them are dropped.
+        """
         if self.__class__.yolo_model is None:
             return {"success": False, "error": "YOLOv8 model not loaded"}
         
@@ -264,6 +300,7 @@ class OCRProcessor:
             
             # Merge overlapping text detections
             detections = self.merge_overlapping_detections(detections)
+            detections = self.drop_detections_in_regions(detections, ignore_regions, image_size)
             
             response = {
                 "success": True,

@@ -88,7 +88,7 @@ def main():
     report, recalls = [], []
     for i, scene in enumerate(scenes):
         path = str(FULLSIZE_IMAGES_DIR / video_id / f"{i}.jpg")
-        result = ocr.process_image_with_yolo(path)
+        result = ocr.process_image_with_yolo(path, scene.get("ignore_regions"))
         detections = result.get("detections", [])
         texts = []
         image = cv2.imread(path)

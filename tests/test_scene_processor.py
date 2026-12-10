@@ -513,5 +513,29 @@ class FrameRateRoundingTests(unittest.TestCase):
         self.assertEqual(len(times), 3)
 
 
+class LiveRegionTests(unittest.TestCase):
+    def test_webcam_column_becomes_a_normalised_box(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[0:100, 200:256] = False
+        regions = SceneProcessor.live_regions(static)
+        self.assertEqual(len(regions), 1)
+        x1, y1, x2, y2 = regions[0]
+        self.assertAlmostEqual(x1, 199 / 256, places=2)
+        self.assertAlmostEqual(x2, 1.0, places=2)
+        self.assertEqual((y1, y2), (0.0, 1.0))   # side strip covers the participant list below
+
+    def test_live_box_in_the_middle_is_not_stretched(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[40:80, 100:150] = False
+        (x1, y1, x2, y2), = SceneProcessor.live_regions(static)
+        self.assertLess(y2 - y1, 0.5)
+
+    def test_tiny_live_spots_and_no_mask_are_ignored(self):
+        static = np.ones((144, 256), dtype=bool)
+        static[10:13, 10:13] = False
+        self.assertEqual(SceneProcessor.live_regions(static), [])
+        self.assertEqual(SceneProcessor.live_regions(None), [])
+
+
 if __name__ == "__main__":
     unittest.main()
