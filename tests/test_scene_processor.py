@@ -497,5 +497,21 @@ class SmallChangeDetectionTests(unittest.TestCase):
         self.assertFalse(SceneProcessor._is_build(before, swapped, None, 12))
 
 
+class FrameRateRoundingTests(unittest.TestCase):
+    def test_slide_shown_for_two_seconds_at_16_fps_is_kept(self):
+        # At 16 fps the samples are 0.99999 s apart, so two samples are just under 2.0 s.
+        def slide(left):
+            image = np.full((144, 256), 240, np.uint8)
+            image[30:60, left:left + 60] = 30
+            image[90:120, left:left + 60] = 30
+            return image
+        step = 0.9999
+        shown = [slide(10)] * 5 + [slide(100)] * 2 + [slide(190)] * 3
+        samples = [(i * step, image) for i, image in enumerate(shown)]
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        times, _ = SceneProcessor()._select_adaptive_timestamps(samples, 9 * step, options, [])
+        self.assertEqual(len(times), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,6 +37,7 @@ ADAPTIVE_PRESETS = {
     "fewer": {"change_threshold": 0.015, "keep_builds": "none", "large_build": 1.0},
 }
 MINIMUM_SLIDE_DURATION_FLOOR = 2.0
+FLOOR_ROUNDING_TOLERANCE = 0.05
 # The slide image is taken near the END of each slide's interval, once step-by-step
 # builds are on screen and before the next transition starts. Taking it at the start
 # meant merged builds were missing from the image that OCR reads.
@@ -544,7 +545,11 @@ class SceneProcessor:
             reference = signature
             previous = selected[-1]
             separation = timestamp - previous["time"]
-            preserve = preserve_replacements and replacement and separation >= MINIMUM_SLIDE_DURATION_FLOOR
+            # Two samples are 2 s apart only up to frame-rate rounding (1.9995 s at 16 fps).
+            preserve = (
+                preserve_replacements and replacement
+                and separation >= MINIMUM_SLIDE_DURATION_FLOOR - FLOOR_ROUNDING_TOLERANCE
+            )
             if separation < minimum_duration and not preserve:
                 merged_by_minimum_duration += 1
                 if not preserve_replacements and previous["time"] > 0:
