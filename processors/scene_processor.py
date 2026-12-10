@@ -10,9 +10,19 @@ from concurrent.futures import ThreadPoolExecutor
 
 from project_paths import SCENES_DIR, THUMBNAILS_DIR, FULLSIZE_IMAGES_DIR, SUMMARIES_DIR
 
-SIGNATURE_SIZE = (128, 72)
+# 256x144 keeps thin, low-contrast text visible (128x72 blurred it below the noise).
+SIGNATURE_SIZE = (256, 144)
 PIXEL_CHANGE_LEVEL = 18
 INK_LEVEL = 25
+# The pixel level is learned from the video's own noise (see _noise_pixel_level),
+# so low-contrast slides are not lost while noisy video does not trigger changes.
+MIN_PIXEL_CHANGE_LEVEL = 8
+INK_MARGIN = 7                 # ink must differ from the background by level + margin
+NOISE_PERCENTILE = 99.9
+NOISE_LEVEL_FACTOR = 2.0
+# A small change still counts as a new slide when content was both removed and added
+# (a changed title or label) rather than only added (a build) or only recoloured.
+REPLACEMENT_MIN_FRACTION = 0.0015
 # Share of the frame (outside live regions) that must change to count at all,
 # e.g. ignoring cursor movement and compression noise.
 NOISE_CHANGE_FRACTION = 0.003
@@ -212,6 +222,10 @@ class SceneProcessor:
             timestamps, diagnostics, static_mask = self._detect_adaptive(
                 video_path, options, chapter_timestamps
             )
+            timestamps = self._refine_timestamps(
+                video_path, timestamps, chapter_timestamps, static_mask,
+                diagnostics.get("pixel_change_level", PIXEL_CHANGE_LEVEL),
+            )
 
         diagnostics_path = SCENES_DIR / f"{video_id}_diagnostics.json"
         diagnostics_path.write_text(json.dumps(diagnostics), encoding="utf-8")
@@ -316,13 +330,14 @@ class SceneProcessor:
                 "detected_changes": 1,
             }, None
         mask = self._static_area_mask([signature for _, signature in samples])
+        level = self._noise_pixel_level([signature for _, signature in samples], mask)
         timestamps, diagnostics = self._select_adaptive_timestamps(
-            samples, duration_seconds, options, chapter_timestamps, mask
+            samples, duration_seconds, options, chapter_timestamps, mask, level
         )
         diagnostics["preset_counts"] = {
             detail: len(self._select_adaptive_timestamps(
                 samples, duration_seconds, {**options, "adaptive_detail": detail},
-                chapter_timestamps, mask,
+                chapter_timestamps, mask, level,
             )[0])
             for detail in ADAPTIVE_PRESETS
         }
@@ -331,6 +346,7 @@ class SceneProcessor:
             "frame_count": frame_count,
             "sampled_frames": len(samples),
             "sample_interval_seconds": sample_interval,
+            "pixel_change_level": level,
             "static_area_percent": (
                 100.0 if mask is None else float(mask.mean() * 100)
             ),
@@ -388,37 +404,90 @@ class SceneProcessor:
         live = (change_counts / quiet_pairs) > LIVE_REGION_ACTIVITY
         if not live.any():
             return None
-        live = cv2.dilate(live.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        live = cv2.dilate(live.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
         static = ~live
         return static if static.mean() >= 0.3 else None
 
     @staticmethod
-    def _change_fraction(first, second, mask=None):
-        changed = cv2.absdiff(first, second) > PIXEL_CHANGE_LEVEL
+    def _noise_pixel_level(signatures, mask=None):
+        """Pixel-difference level just above this video's own frame-to-frame noise.
+
+        Uses pairs of neighbouring samples that look unchanged at the default level,
+        so slide transitions and webcam movement do not inflate the estimate.
+        """
+        values = []
+        for previous, current in zip(signatures, signatures[1:]):
+            diff = cv2.absdiff(previous, current)
+            region = diff if mask is None else diff[mask]
+            if float((region > PIXEL_CHANGE_LEVEL).mean()) < NOISE_CHANGE_FRACTION:
+                values.append(region.ravel())
+        if len(values) < 5:
+            return PIXEL_CHANGE_LEVEL
+        noise = float(np.percentile(np.concatenate(values), NOISE_PERCENTILE))
+        level = int(math.ceil(NOISE_LEVEL_FACTOR * noise))
+        return max(MIN_PIXEL_CHANGE_LEVEL, min(PIXEL_CHANGE_LEVEL, level))
+
+    @staticmethod
+    def _change_fraction(first, second, mask=None, level=PIXEL_CHANGE_LEVEL):
+        changed = cv2.absdiff(first, second) > level
         if mask is None:
             return float(changed.mean())
         return float(changed[mask].mean())
 
     @staticmethod
-    def _is_additive_change(before, after, mask=None):
-        """True when new content appears without removing existing content (a build)."""
+    def _ink_added_removed(before, after, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """Count changed pixels where ink appeared and where ink disappeared."""
         before = before.astype(np.int16)
         after = after.astype(np.int16)
         region = np.ones(before.shape, dtype=bool) if mask is None else mask
         background = float(np.median(before[region]))
-        ink_before = np.abs(before - background) > INK_LEVEL
-        ink_after = np.abs(after - background) > INK_LEVEL
-        changed = (np.abs(after - before) > PIXEL_CHANGE_LEVEL) & region
+        ink_level = (
+            INK_LEVEL if level >= PIXEL_CHANGE_LEVEL else level + INK_MARGIN
+        )
+        ink_before = np.abs(before - background) > ink_level
+        ink_after = np.abs(after - background) > ink_level
+        changed = (np.abs(after - before) > level) & region
         added = int(np.count_nonzero(changed & ink_after & ~ink_before))
         removed = int(np.count_nonzero(changed & ink_before & ~ink_after))
+        return added, removed, int(np.count_nonzero(region))
+
+    @classmethod
+    def _is_additive_change(cls, before, after, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """True when new content appears without removing existing content (a build)."""
+        added, removed, region_size = cls._ink_added_removed(before, after, mask, level)
         return (
             added > 0
             and removed <= BUILD_REMOVED_RATIO * added
-            and removed < NOISE_CHANGE_FRACTION * np.count_nonzero(region)
+            and removed < NOISE_CHANGE_FRACTION * region_size
         )
 
+    @classmethod
+    def _is_build(cls, before, after, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """A build only adds content; removing or swapping anything makes it a new slide."""
+        return cls._is_additive_change(before, after, mask, level) and not (
+            cls._is_content_replacement(before, after, mask, level)
+        )
+
+    @staticmethod
+    def _is_content_replacement(before, after, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """True when content was both removed and added, e.g. a title or label was swapped.
+
+        Counts changed pixels that moved away from the background (content gained)
+        and towards it (content lost); a build only gains, a swap does both.
+        """
+        before = before.astype(np.int16)
+        after = after.astype(np.int16)
+        region = np.ones(before.shape, dtype=bool) if mask is None else mask
+        background = float(np.median(before[region]))
+        changed = (np.abs(after - before) > level) & region
+        gained = int(np.count_nonzero(changed & (np.abs(after - background) > np.abs(before - background))))
+        lost = int(np.count_nonzero(changed & (np.abs(after - background) < np.abs(before - background))))
+        floor = REPLACEMENT_MIN_FRACTION * np.count_nonzero(region)
+        return gained >= floor and lost >= floor
+
     def _select_adaptive_timestamps(
-        self, samples, duration_seconds, options, chapter_timestamps, mask=None
+        self, samples, duration_seconds, options, chapter_timestamps, mask=None,
+        level=PIXEL_CHANGE_LEVEL,
     ):
         """Turn sampled signatures into final slide timestamps for one detail level.
 
@@ -447,28 +516,31 @@ class SceneProcessor:
         replacements_preserved = 0
         for index in range(1, len(samples)):
             timestamp, signature = samples[index]
-            if self._change_fraction(state, signature, mask) < NOISE_CHANGE_FRACTION:
+            if self._change_fraction(state, signature, mask, level) < NOISE_CHANGE_FRACTION:
                 continue
             if index + 1 < len(samples):
                 still_changing = self._change_fraction(
-                    signature, samples[index + 1][1], mask
+                    signature, samples[index + 1][1], mask, level
                 )
                 if still_changing >= NOISE_CHANGE_FRACTION:
                     continue
             state = signature
             visual_changes += 1
-            novelty = self._change_fraction(reference, signature, mask)
-            if novelty < change_threshold:
+            novelty = self._change_fraction(reference, signature, mask, level)
+            if novelty < change_threshold and not (
+                novelty >= DUPLICATE_CHANGE_FRACTION
+                and self._is_content_replacement(reference, signature, mask, level)
+            ):
                 small_changes_merged += 1
                 reference = signature
                 continue
             if keep_builds != "all" and novelty < MAXIMUM_BUILD_FRACTION and (
-                self._is_additive_change(reference, signature, mask)
+                self._is_build(reference, signature, mask, level)
             ) and (keep_builds == "none" or novelty < preset["large_build"]):
                 builds_merged += 1
                 reference = signature
                 continue
-            replacement = not self._is_additive_change(reference, signature, mask)
+            replacement = not self._is_build(reference, signature, mask, level)
             reference = signature
             previous = selected[-1]
             separation = timestamp - previous["time"]
@@ -531,6 +603,46 @@ class SceneProcessor:
         cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(seconds * fps)))
         success, frame = cap.read()
         return self._signature(frame) if success else None
+
+    def _refine_timestamps(self, video_path, timestamps, chapter_timestamps, mask, level):
+        """Move each detected time back from the 1 s sample to the frame where the slide changed."""
+        cap = cv2.VideoCapture(video_path)
+        try:
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            if fps <= 0:
+                return timestamps
+            return [
+                timestamp
+                if timestamp <= 0 or any(abs(timestamp - c) < 0.5 for c in chapter_timestamps)
+                else self._refine_change_time(cap, fps, timestamp, mask, level)
+                for timestamp in timestamps
+            ]
+        finally:
+            cap.release()
+
+    def _refine_change_time(self, cap, fps, timestamp, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """Earliest frame in the second before ``timestamp`` that already shows the new slide.
+
+        Detection samples once per second, so a slide that changed at 12.4 s is
+        reported at 13.0 s. A binary search over the frames in between finds the
+        first frame that equals the detected state (a cross-fade is dated by when
+        it finishes, which is when the new slide is fully visible).
+        """
+        high = int(round(timestamp * fps))
+        low = max(0, high - int(round(fps * SETTLED_FRAME_STEP_SECONDS)))
+        target = self._signature_at(cap, fps, high / fps)
+        if target is None or high <= low:
+            return timestamp
+        while low < high:
+            middle = (low + high) // 2
+            candidate = self._signature_at(cap, fps, middle / fps)
+            if candidate is not None and self._change_fraction(
+                candidate, target, mask, level
+            ) < NOISE_CHANGE_FRACTION:
+                high = middle
+            else:
+                low = middle + 1
+        return round(high / fps, 3)
 
     def _settled_end_time(self, cap, fps, start, end, mask=None):
         """Latest time in [start, end) that is steady: after builds, before the next transition.

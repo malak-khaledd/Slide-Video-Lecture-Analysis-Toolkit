@@ -395,5 +395,107 @@ class SettledEndFrameTests(unittest.TestCase):
         self.assertEqual(len(result), 2)
 
 
+class FrameAccurateTimestampTests(unittest.TestCase):
+    """Detection samples once per second; the reported time must still be the real change."""
+
+    FPS = 10
+
+    def make_video(self, change_at, webcam=False):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "cut.avi")
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"MJPG"), self.FPS, (FRAME_WIDTH, FRAME_HEIGHT))
+        first = render_slide(title="Intro", bullets=["one two", "three four"], shown=2)
+        second = render_slide(title="Second", bullets=["five six", "seven eight"], shown=2)
+        for frame_number in range(int(40 * self.FPS)):
+            image = (second if frame_number / self.FPS >= change_at else first).copy()
+            if webcam:
+                inset = np.full((90, 120, 3), 60, np.uint8)
+                cv2.ellipse(inset, (int(60 + 12 * math.sin(frame_number / 3)), 50), (25, 32), 0, 0, 360, (150, 170, 210), -1)
+                image[FRAME_HEIGHT - 95:FRAME_HEIGHT - 5, FRAME_WIDTH - 125:FRAME_WIDTH - 5] = inset
+            writer.write(image)
+        writer.release()
+        return path
+
+    def test_cut_between_samples_is_dated_to_the_frame(self):
+        path = self.make_video(20.4)
+        cap = cv2.VideoCapture(path)
+        try:
+            refined = SceneProcessor()._refine_change_time(cap, self.FPS, 21.0)
+        finally:
+            cap.release()
+        self.assertAlmostEqual(refined, 20.4, delta=0.11)
+
+    def test_cut_exactly_on_a_sample_does_not_move(self):
+        path = self.make_video(20.0)
+        cap = cv2.VideoCapture(path)
+        try:
+            refined = SceneProcessor()._refine_change_time(cap, self.FPS, 20.0)
+        finally:
+            cap.release()
+        self.assertAlmostEqual(refined, 20.0, delta=0.11)
+
+    def test_detect_pipeline_reports_refined_time(self):
+        path = self.make_video(20.4, webcam=True)
+        processor = SceneProcessor()
+        timestamps, diagnostics, mask = processor._detect_adaptive(
+            path, {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}, []
+        )
+        refined = processor._refine_timestamps(path, timestamps, [], mask, diagnostics["pixel_change_level"])
+        self.assertEqual(len(refined), 2)
+        self.assertAlmostEqual(refined[1], 20.4, delta=0.11)
+
+    def test_chapter_timestamps_are_left_alone(self):
+        path = self.make_video(20.4)
+        processor = SceneProcessor()
+        self.assertEqual(processor._refine_timestamps(path, [0.0, 30.0], [30.0], None, 18), [0.0, 30.0])
+
+
+class SmallChangeDetectionTests(unittest.TestCase):
+    """Small and low-contrast replacements are slides; builds and noise are not."""
+
+    def detect(self, plan, detail="fewer", noise=0.0, duration=60):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = os.path.join(directory.name, "small.avi")
+        write_video(path, plan, duration, webcam=True)
+        times, _ = SceneProcessor().detect_adaptive_scenes(
+            path, {**detection_options(detail, 10, 0), "preserve_slide_replacements": True}, []
+        )
+        return [round(t) for t in times]
+
+    def test_title_only_change_is_a_new_slide_in_fewer(self):
+        plan = [
+            (0, dict(title="Step 1: Initialise the weights", bullets=["alpha beta", "gamma delta"], shown=2)),
+            (20, dict(title="Step 2: Compute the loss", bullets=["alpha beta", "gamma delta"], shown=2)),
+        ]
+        self.assertEqual(self.detect(plan), [0, 20])
+
+    def test_pure_build_is_still_not_a_new_slide_in_fewer(self):
+        plan = [
+            (0, dict(title="Build", bullets=["alpha beta", "gamma delta", "epsilon zeta"], shown=1)),
+            (20, dict(title="Build", bullets=["alpha beta", "gamma delta", "epsilon zeta"], shown=2)),
+        ]
+        self.assertEqual(self.detect(plan), [0])
+
+    def test_pixel_level_follows_the_video_noise(self):
+        quiet = [np.full((72, 128), 128, np.uint8) for _ in range(30)]
+        self.assertEqual(SceneProcessor._noise_pixel_level(quiet), 8)
+        rng = np.random.default_rng(0)
+        noisy = [np.clip(128 + rng.normal(0, 6, (72, 128)), 0, 255).astype(np.uint8) for _ in range(30)]
+        self.assertGreater(SceneProcessor._noise_pixel_level(noisy), 8)
+        self.assertLessEqual(SceneProcessor._noise_pixel_level(noisy), 18)
+
+    def test_content_replacement_needs_both_gain_and_loss(self):
+        before = np.full((144, 256), 240, np.uint8)
+        before[10:20, 10:110] = 40
+        added = before.copy(); added[60:70, 10:110] = 40
+        swapped = before.copy(); swapped[10:20, 10:110] = 240; swapped[60:70, 10:110] = 40
+        self.assertFalse(SceneProcessor._is_content_replacement(before, added, None, 12))
+        self.assertTrue(SceneProcessor._is_content_replacement(before, swapped, None, 12))
+        self.assertTrue(SceneProcessor._is_build(before, added, None, 12))
+        self.assertFalse(SceneProcessor._is_build(before, swapped, None, 12))
+
+
 if __name__ == "__main__":
     unittest.main()
