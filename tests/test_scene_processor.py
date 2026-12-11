@@ -537,5 +537,26 @@ class LiveRegionTests(unittest.TestCase):
         self.assertEqual(SceneProcessor.live_regions(None), [])
 
 
+class SideStripMaskTests(unittest.TestCase):
+    def test_edge_strip_is_extended_to_full_height_and_to_the_edge(self):
+        live = np.zeros((144, 256), dtype=bool)
+        live[38:102, 205:252] = True          # speaker video, 4 px short of the right edge
+        extended = SceneProcessor._extend_side_strips(live)
+        self.assertTrue(extended[:, 205:].all())
+        self.assertFalse(extended[:, :205].any())
+
+    def test_wide_or_central_boxes_are_not_extended(self):
+        wide = np.zeros((144, 256), dtype=bool); wide[20:120, 100:256] = True
+        self.assertEqual(int(SceneProcessor._extend_side_strips(wide).sum()), int(wide.sum()))
+        middle = np.zeros((144, 256), dtype=bool); middle[40:80, 100:150] = True
+        self.assertEqual(int(SceneProcessor._extend_side_strips(middle).sum()), int(middle.sum()))
+
+    def test_content_that_is_new_on_a_blank_slide_is_not_a_replacement(self):
+        before = np.full((144, 256), 240, np.uint8)
+        photo = before.copy()
+        photo[40:100, 60:200] = np.tile(np.array([250, 120], np.uint8), 70)   # bright and dark pixels
+        self.assertFalse(SceneProcessor._is_content_replacement(before, photo, None, 10))
+
+
 if __name__ == "__main__":
     unittest.main()

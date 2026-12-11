@@ -39,6 +39,7 @@ ADAPTIVE_PRESETS = {
 MINIMUM_SLIDE_DURATION_FLOOR = 2.0
 FLOOR_ROUNDING_TOLERANCE = 0.05
 SIDE_STRIP_MAX_WIDTH = 0.25
+SIDE_STRIP_EDGE_MARGIN = 6   # pixels of the 256-wide signature
 LIVE_REGION_MIN_AREA = 0.004   # smaller live blobs (a cursor) are not worth masking
 # The slide image is taken near the END of each slide's interval, once step-by-step
 # builds are on screen and before the next transition starts. Taking it at the start
@@ -408,8 +409,30 @@ class SceneProcessor:
         if not live.any():
             return None
         live = cv2.dilate(live.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        live = SceneProcessor._extend_side_strips(live)
         static = ~live
         return static if static.mean() >= 0.3 else None
+
+    @staticmethod
+    def _extend_side_strips(live):
+        """Make a moving box on the left or right edge cover the whole strip.
+
+        A speaker video sits in a side strip that moves only part of the time and
+        its movement outside the box would otherwise look like slide changes.
+        """
+        height, width = live.shape
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(live.astype(np.uint8), connectivity=8)
+        extended = live.copy()
+        for index in range(1, count):
+            x, _y, w, _h, area = stats[index]
+            if area < LIVE_REGION_MIN_AREA * width * height or w / width > SIDE_STRIP_MAX_WIDTH:
+                continue
+            # A strip next to the edge keeps its border moving too, so reach the edge.
+            near_left = x <= SIDE_STRIP_EDGE_MARGIN
+            near_right = x + w >= width - SIDE_STRIP_EDGE_MARGIN
+            if near_left or near_right:
+                extended[:, (0 if near_left else x):(x + w if not near_right else width)] = True
+        return extended
 
     @staticmethod
     def _noise_pixel_level(signatures, mask=None):
@@ -484,7 +507,12 @@ class SceneProcessor:
         background = float(np.median(before[region]))
         changed = (np.abs(after - before) > level) & region
         gained = int(np.count_nonzero(changed & (np.abs(after - background) > np.abs(before - background))))
-        lost = int(np.count_nonzero(changed & (np.abs(after - background) < np.abs(before - background))))
+        # Only content that was really there before counts as lost. A photo that
+        # appears on a white slide has bright pixels, but nothing was removed.
+        was_content = np.abs(before - background) >= level
+        lost = int(np.count_nonzero(
+            changed & was_content & (np.abs(after - background) < np.abs(before - background))
+        ))
         floor = REPLACEMENT_MIN_FRACTION * np.count_nonzero(region)
         return gained >= floor and lost >= floor
 
