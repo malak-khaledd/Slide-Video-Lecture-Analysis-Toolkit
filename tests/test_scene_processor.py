@@ -25,7 +25,7 @@ fastapi_responses_module = sys.modules.setdefault(
 fastapi_responses_module.JSONResponse = object
 fastapi_module.responses = fastapi_responses_module
 
-from processors.scene_processor import SceneProcessor, resolve_minimum_slide_duration
+from processors.scene_processor import DUPLICATE_CHANGE_FRACTION, SceneProcessor, resolve_minimum_slide_duration
 
 
 FRAME_WIDTH, FRAME_HEIGHT, FRAME_RATE = 640, 360, 1
@@ -596,6 +596,56 @@ class VideoSegmentTests(unittest.TestCase):
         kept, removed = SceneProcessor._merge_video_changes(selected, [(35.0, 100.0)])
         self.assertEqual(len(kept), 4)
         self.assertEqual(removed, 0)
+
+
+class SlowReplacementTests(unittest.TestCase):
+    """A slide replaced one small block at a time must still become a new slide."""
+
+    @staticmethod
+    def frame(step):
+        image = np.full((144, 256), 240, np.uint8)
+        for block in range(8):
+            top, left = 10 + block * 16, 20
+            # block shows "old" content until its step, then "new" content next to it
+            if step > block:
+                image[top:top + 2, left + 120:left + 150] = 30
+            else:
+                image[top:top + 2, left:left + 30] = 30
+        return image
+
+    def run_detection(self):
+        samples = []
+        second = 0.0
+        for step in range(9):
+            for _ in range(8):
+                samples.append((second, self.frame(step)))
+                second += 1.0
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        return SceneProcessor()._select_adaptive_timestamps(samples, second, options, [])
+
+    def test_each_step_is_small_but_the_total_is_a_new_slide(self):
+        a, b = self.frame(0), self.frame(1)
+        step_change = SceneProcessor._change_fraction(a, b, None, 12)
+        total_change = SceneProcessor._change_fraction(a, self.frame(8), None, 12)
+        self.assertLess(step_change, DUPLICATE_CHANGE_FRACTION)
+        self.assertGreater(total_change, 0.015)
+
+    def test_slow_replacement_is_detected(self):
+        times, diagnostics = self.run_detection()
+        self.assertGreaterEqual(len(times), 2)
+        self.assertGreaterEqual(diagnostics["drift_promoted"], 1)
+
+    def test_a_pure_build_sequence_is_not_promoted(self):
+        samples = []
+        for step in range(9):
+            image = np.full((144, 256), 240, np.uint8)
+            for block in range(step):
+                image[10 + block * 16:15 + block * 16, 20:50] = 30
+            samples += [(step * 8.0 + i, image) for i in range(8)]
+        options = {**detection_options("fewer", 10, 0), "preserve_slide_replacements": True}
+        times, diagnostics = SceneProcessor()._select_adaptive_timestamps(samples, 72.0, options, [])
+        self.assertEqual(len(times), 1)
+        self.assertEqual(diagnostics["drift_promoted"], 0)
 
 
 if __name__ == "__main__":

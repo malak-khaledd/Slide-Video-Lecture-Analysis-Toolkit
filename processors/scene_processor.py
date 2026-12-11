@@ -552,8 +552,10 @@ class SceneProcessor:
         )
         selected = [{"time": 0.0, "strength": 1.0}]
         reference = samples[0][1]
+        anchor = samples[0][1]          # the picture when the current slide started
         state = samples[0][1]
         visual_changes = 0
+        drift_promoted = 0
         small_changes_merged = 0
         builds_merged = 0
         merged_by_minimum_duration = 0
@@ -571,20 +573,23 @@ class SceneProcessor:
             state = signature
             visual_changes += 1
             novelty = self._change_fraction(reference, signature, mask, level)
-            if novelty < change_threshold and not (
+            drifted = self._has_drifted(anchor, signature, mask, level, change_threshold)
+            if novelty < change_threshold and not drifted and not (
                 novelty >= DUPLICATE_CHANGE_FRACTION
                 and self._is_content_replacement(reference, signature, mask, level)
             ):
                 small_changes_merged += 1
                 reference = signature
                 continue
-            if keep_builds != "all" and novelty < MAXIMUM_BUILD_FRACTION and (
+            if keep_builds != "all" and novelty < MAXIMUM_BUILD_FRACTION and not drifted and (
                 self._is_build(reference, signature, mask, level)
             ) and (keep_builds == "none" or novelty < preset["large_build"]):
                 builds_merged += 1
                 reference = signature
                 continue
-            replacement = not self._is_build(reference, signature, mask, level)
+            if drifted and novelty < change_threshold:
+                drift_promoted += 1
+            replacement = drifted or not self._is_build(reference, signature, mask, level)
             reference = signature
             previous = selected[-1]
             separation = timestamp - previous["time"]
@@ -602,6 +607,7 @@ class SceneProcessor:
             if preserve and separation < minimum_duration:
                 replacements_preserved += 1
             selected.append({"time": timestamp, "strength": novelty})
+            anchor = signature
 
         selected, video_changes_merged = self._merge_video_changes(selected, video_segments)
         visual_timestamps = [round(item["time"], 3) for item in selected]
@@ -639,6 +645,7 @@ class SceneProcessor:
             "visual_changes": visual_changes,
             "small_changes_merged": small_changes_merged,
             "builds_merged": builds_merged,
+            "drift_promoted": drift_promoted,
             "video_segments": [[round(a, 1), round(b, 1)] for a, b in video_segments],
             "video_changes_merged": video_changes_merged,
             "merged_by_minimum_duration": merged_by_minimum_duration,
@@ -683,6 +690,19 @@ class SceneProcessor:
             else:
                 runs.append([times[index], times[index]])
         return [(a, b) for a, b in runs if b - a >= VIDEO_MIN_SECONDS]
+
+    @classmethod
+    def _has_drifted(cls, anchor, signature, mask, level, change_threshold):
+        """True when many small steps added up to a different slide.
+
+        Each step is compared with the previous state, so a slide that is
+        replaced bit by bit never looks new. Comparing with the picture from
+        when the slide started catches that; pure builds stay builds.
+        """
+        return (
+            cls._change_fraction(anchor, signature, mask, level) >= change_threshold
+            and not cls._is_build(anchor, signature, mask, level)
+        )
 
     @staticmethod
     def _merge_video_changes(selected, video_segments):
