@@ -39,6 +39,15 @@ ADAPTIVE_PRESETS = {
 MINIMUM_SLIDE_DURATION_FLOOR = 2.0
 FLOOR_ROUNDING_TOLERANCE = 0.05
 SIDE_STRIP_MAX_WIDTH = 0.25
+# A video playing inside the lecture changes the picture on most seconds, unlike
+# slides, whose builds and handwriting change it only now and then.
+VIDEO_ACTIVITY_FRACTION = 0.002   # share of pixels that must change between samples
+VIDEO_WINDOW_SECONDS = 30.0
+VIDEO_MIN_DENSITY = 0.2           # share of active samples inside the window
+VIDEO_MIN_SECONDS = 20.0
+VIDEO_JOIN_GAP_SECONDS = 20.0
+VIDEO_EDGE_PROTECT_SECONDS = 10.0
+VIDEO_MIN_DETECTIONS = 6          # a segment needs a burst of changes before it is merged
 SIDE_STRIP_EDGE_MARGIN = 6   # pixels of the 256-wide signature
 LIVE_REGION_MIN_AREA = 0.004   # smaller live blobs (a cursor) are not worth masking
 # The slide image is taken near the END of each slide's interval, once step-by-step
@@ -537,6 +546,10 @@ class SceneProcessor:
         )
         keep_builds = preset["keep_builds"] if merge_similar else "all"
 
+        video_segments = (
+            self._find_video_segments(samples, mask, level)
+            if options.get("merge_video_segments", True) else []
+        )
         selected = [{"time": 0.0, "strength": 1.0}]
         reference = samples[0][1]
         state = samples[0][1]
@@ -590,6 +603,7 @@ class SceneProcessor:
                 replacements_preserved += 1
             selected.append({"time": timestamp, "strength": novelty})
 
+        selected, video_changes_merged = self._merge_video_changes(selected, video_segments)
         visual_timestamps = [round(item["time"], 3) for item in selected]
         priorities = {
             round(item["time"], 3): item["strength"] for item in selected
@@ -625,6 +639,8 @@ class SceneProcessor:
             "visual_changes": visual_changes,
             "small_changes_merged": small_changes_merged,
             "builds_merged": builds_merged,
+            "video_segments": [[round(a, 1), round(b, 1)] for a, b in video_segments],
+            "video_changes_merged": video_changes_merged,
             "merged_by_minimum_duration": merged_by_minimum_duration,
             "preserve_slide_replacements": preserve_replacements,
             "short_replacements_preserved": replacements_preserved,
@@ -633,6 +649,58 @@ class SceneProcessor:
             "chapter_boundaries_added": len(chapter_timestamps),
             "detected_changes": len(timestamps),
         }
+
+    @staticmethod
+    def _find_video_segments(samples, mask=None, level=PIXEL_CHANGE_LEVEL):
+        """Time ranges [start, end] where a video plays inside the lecture.
+
+        The picture changes on a large share of the samples there. Handwriting and
+        one-by-one builds change it far less often, so they are not matched.
+        """
+        if len(samples) < 3:
+            return []
+        times = [t for t, _ in samples]
+        active = [0.0] + [
+            1.0 if SceneProcessor._change_fraction(a[1], b[1], mask, level) > VIDEO_ACTIVITY_FRACTION
+            else 0.0
+            for a, b in zip(samples, samples[1:])
+        ]
+        half = VIDEO_WINDOW_SECONDS / 2
+        in_video = []
+        low = high = 0
+        for index, now in enumerate(times):
+            while times[low] < now - half:
+                low += 1
+            while high < len(times) and times[high] <= now + half:
+                high += 1
+            in_video.append(sum(active[low:high]) / max(1, high - low) >= VIDEO_MIN_DENSITY)
+        runs = []
+        for index, flag in enumerate(in_video):
+            if not flag:
+                continue
+            if runs and times[index] - runs[-1][1] <= VIDEO_JOIN_GAP_SECONDS:
+                runs[-1][1] = times[index]
+            else:
+                runs.append([times[index], times[index]])
+        return [(a, b) for a, b in runs if b - a >= VIDEO_MIN_SECONDS]
+
+    @staticmethod
+    def _merge_video_changes(selected, video_segments):
+        """Keep one slide per video segment that produced a burst of changes.
+
+        A playing video gives many "slides" in a row. Segments with only a few
+        changes are left alone so that real slides are never dropped.
+        """
+        remove = set()
+        for start, end in video_segments:
+            inside = [i for i, item in enumerate(selected) if start <= item["time"] <= end]
+            if len(inside) < VIDEO_MIN_DETECTIONS:
+                continue
+            for i in inside[1:]:
+                if selected[i]["time"] < end - VIDEO_EDGE_PROTECT_SECONDS:
+                    remove.add(i)
+        kept = [item for i, item in enumerate(selected) if i not in remove]
+        return kept, len(remove)
 
     @staticmethod
     def live_regions(static_mask):

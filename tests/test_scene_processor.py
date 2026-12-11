@@ -558,5 +558,45 @@ class SideStripMaskTests(unittest.TestCase):
         self.assertFalse(SceneProcessor._is_content_replacement(before, photo, None, 10))
 
 
+class VideoSegmentTests(unittest.TestCase):
+    @staticmethod
+    def samples(playing):
+        rng = np.random.default_rng(3)
+        out = []
+        for second in range(120):
+            if playing[0] <= second < playing[1]:
+                image = rng.integers(0, 255, (144, 256), dtype=np.uint8)   # a video: every sample differs
+            else:
+                image = np.full((144, 256), 240, np.uint8)
+            out.append((float(second), image))
+        return out
+
+    def test_continuous_change_is_found_as_one_video_segment(self):
+        segments = SceneProcessor._find_video_segments(self.samples((30, 90)), None, 10)
+        self.assertEqual(len(segments), 1)
+        start, end = segments[0]
+        self.assertLessEqual(abs(start - 30), 16)
+        self.assertLessEqual(abs(end - 90), 16)
+
+    def test_slides_and_occasional_builds_are_not_video(self):
+        samples = self.samples((200, 200))
+        for second in (20, 55, 80):                       # three builds, far apart
+            samples = [(t, (img if not (second <= t < second + 40) else np.where(img > 0, img - 60, img).astype(np.uint8)))
+                       for t, img in samples]
+        self.assertEqual(SceneProcessor._find_video_segments(samples, None, 10), [])
+
+    def test_burst_inside_a_segment_keeps_first_and_end_changes(self):
+        selected = [{"time": float(t), "strength": 1.0} for t in (0, 10, 40, 50, 60, 70, 80, 90, 98)]
+        kept, removed = SceneProcessor._merge_video_changes(selected, [(35.0, 100.0)])
+        self.assertEqual([item["time"] for item in kept], [0.0, 10.0, 40.0, 90.0, 98.0])
+        self.assertEqual(removed, 4)
+
+    def test_segment_with_few_changes_is_left_alone(self):
+        selected = [{"time": float(t), "strength": 1.0} for t in (0, 40, 50, 60)]
+        kept, removed = SceneProcessor._merge_video_changes(selected, [(35.0, 100.0)])
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(removed, 0)
+
+
 if __name__ == "__main__":
     unittest.main()
